@@ -352,10 +352,9 @@ fn test_verify_corrupted_signature_rejected() {
 }
 
 #[test]
-fn test_sign_is_deterministic() {
-    // Regression: signing the same input twice must produce byte-identical
-    // archives. Previously inner file mtimes used SystemTime::now() which
-    // drifted between runs.
+fn test_sign_twice_both_verify() {
+    // Signatures carry signingTime=now, so two runs differ in CERT.RSA;
+    // entry timestamps stay reproducible and both outputs must verify.
     let tmp = TempDir::new().unwrap();
     let input = create_test_zip(
         tmp.path(),
@@ -391,12 +390,8 @@ fn test_sign_is_deterministic() {
     )
     .unwrap();
 
-    let a = std::fs::read(&out1).unwrap();
-    let b = std::fs::read(&out2).unwrap();
-    assert_eq!(
-        a, b,
-        "signing the same input twice must produce identical bytes"
-    );
+    assert!(ArtifactVerifier::verify(&out1, &keys, &ui).unwrap());
+    assert!(ArtifactVerifier::verify(&out2, &keys, &ui).unwrap());
 }
 
 // --- T3: wrap_msg stress tests ---
@@ -838,4 +833,248 @@ fn test_verify_accepts_interop_signature_variants() {
             "case {name} failed"
         );
     }
+}
+
+fn make_zip_bytes(entry: &str, payload: &[u8]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = FileOptions::<()>::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(entry, opts).unwrap();
+    zip.write_all(payload).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn zip_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    (0..archive.len())
+        .map(|i| {
+            let mut f = archive.by_index(i).unwrap();
+            let name = f.name().to_string();
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn zip_bytes(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = FileOptions::<()>::default().compression_method(CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        zip.start_file(name.as_str(), opts).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn sign_default(tmp: &Path) -> (std::path::PathBuf, KeyChain) {
+    let ui = silent_ui();
+    let keys = KeyChain::new(None, None, &ui).unwrap();
+    let input = create_test_zip(tmp, "in.zip", &[("a.txt", b"hello")]);
+    let out = tmp.join("signed.zip");
+    let nested = ArtifactProcessor::compute_digests_prepare_nested(&input, &keys, &ui).unwrap();
+    ArtifactProcessor::write_signed_zip_with_sources(
+        &input,
+        &out,
+        &keys,
+        &nested.digests,
+        &nested.nested_files,
+        &ui,
+    )
+    .unwrap();
+    (out, keys)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_signed_output_permissions_match_input() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ui = silent_ui();
+    let keys = KeyChain::new(None, None, &ui).unwrap();
+    let input = create_test_zip(tmp.path(), "in.zip", &[("a.txt", b"hello")]);
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let out = tmp.path().join("out.zip");
+    let nested = ArtifactProcessor::compute_digests_prepare_nested(&input, &keys, &ui).unwrap();
+    ArtifactProcessor::write_signed_zip_with_sources(
+        &input,
+        &out,
+        &keys,
+        &nested.digests,
+        &nested.nested_files,
+        &ui,
+    )
+    .unwrap();
+    assert_eq!(
+        out.metadata().unwrap().permissions().mode() & 0o777,
+        0o640,
+        "staged 0600 temp-file mode must not leak into the published output"
+    );
+}
+
+#[test]
+fn test_sign_nested_uppercase_zip_is_signed() {
+    let tmp = TempDir::new().unwrap();
+    let ui = silent_ui();
+    let keys = KeyChain::new(None, None, &ui).unwrap();
+    let inner_path = create_test_zip(tmp.path(), "inner.zip", &[("inner.txt", b"inner")]);
+    let inner_bytes = std::fs::read(&inner_path).unwrap();
+    let input = create_test_zip(
+        tmp.path(),
+        "in.zip",
+        &[("UPPER.ZIP", &inner_bytes), ("a.txt", b"hello")],
+    );
+    let out = tmp.path().join("out.zip");
+    let nested = ArtifactProcessor::compute_digests_prepare_nested(&input, &keys, &ui).unwrap();
+    ArtifactProcessor::write_signed_zip_with_sources(
+        &input,
+        &out,
+        &keys,
+        &nested.digests,
+        &nested.nested_files,
+        &ui,
+    )
+    .unwrap();
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut nested_bytes = Vec::new();
+    archive
+        .by_name("UPPER.ZIP")
+        .unwrap()
+        .read_to_end(&mut nested_bytes)
+        .unwrap();
+    let nested_path = tmp.path().join("nested-out.zip");
+    std::fs::write(&nested_path, &nested_bytes).unwrap();
+    assert!(ArtifactVerifier::verify(&nested_path, &keys, &ui).unwrap());
+}
+
+#[test]
+fn test_sign_rejects_excessively_deep_nesting() {
+    let tmp = TempDir::new().unwrap();
+    let ui = silent_ui();
+    let keys = KeyChain::new(None, None, &ui).unwrap();
+    let mut bytes = make_zip_bytes("a.txt", b"hello");
+    for _ in 0..12 {
+        bytes = make_zip_bytes("n.zip", &bytes);
+    }
+    let input = tmp.path().join("deep.zip");
+    std::fs::write(&input, &bytes).unwrap();
+    let err = ArtifactProcessor::compute_digests_prepare_nested(&input, &keys, &ui).unwrap_err();
+    assert!(format!("{err}").contains("depth exceeds"), "got {err}");
+}
+
+#[test]
+fn test_verify_rejects_expired_signer_cert() {
+    let tmp = TempDir::new().unwrap();
+    let ui = silent_ui();
+    let (signed, keys) = sign_default(tmp.path());
+
+    // Move the dev cert's notAfter into 1996 (same DER length). The embedded
+    // cert is not covered by the PKCS7 signature, so only the validity
+    // check can catch this; SPKI and signature stay intact.
+    let pem = Pem::iter_from_buffer(PUBLIC_KEY.as_bytes())
+        .next()
+        .expect("valid PEM")
+        .expect("PEM block");
+    let (_, cert) = parse_x509_certificate(&pem.contents).unwrap();
+    let na = cert.validity().not_after.to_datetime();
+    let na_text = format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+        na.year(),
+        na.month() as u8,
+        na.day(),
+        na.hour(),
+        na.minute(),
+        na.second()
+    );
+    let mut needle = vec![0x18u8, na_text.len() as u8];
+    needle.extend_from_slice(na_text.as_bytes());
+
+    let mut entries = zip_entries(&signed);
+    let rsa = entries
+        .iter_mut()
+        .find(|(name, _)| name == "META-INF/CERT.RSA")
+        .unwrap();
+    let pos = rsa
+        .1
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("notAfter GeneralizedTime must be inside the embedded cert");
+    rsa.1[pos + 2..pos + 6].copy_from_slice(b"1996");
+
+    let tampered = tmp.path().join("expired.zip");
+    std::fs::write(&tampered, zip_bytes(&entries)).unwrap();
+    let err = ArtifactVerifier::verify(&tampered, &keys, &ui).unwrap_err();
+    assert!(
+        format!("{err}").contains("not valid at signing time"),
+        "got {err}"
+    );
+}
+
+#[test]
+fn test_verify_checks_every_signature_pair() {
+    let tmp = TempDir::new().unwrap();
+    let ui = silent_ui();
+    let (signed, keys) = sign_default(tmp.path());
+    let entries = zip_entries(&signed);
+    let sf = entries
+        .iter()
+        .find(|(name, _)| name == "META-INF/CERT.SF")
+        .unwrap()
+        .1
+        .clone();
+    let rsa = entries
+        .iter()
+        .find(|(name, _)| name == "META-INF/CERT.RSA")
+        .unwrap()
+        .1
+        .clone();
+
+    // A second, valid pair verifies fine.
+    let mut entries = entries.clone();
+    entries.push(("META-INF/OTHER.SF".to_string(), sf.clone()));
+    entries.push(("META-INF/OTHER.RSA".to_string(), rsa.clone()));
+    let multi = tmp.path().join("multi.zip");
+    std::fs::write(&multi, zip_bytes(&entries)).unwrap();
+    assert!(ArtifactVerifier::verify(&multi, &keys, &ui).unwrap());
+
+    // Tampering only the second pair must fail (previously ignored).
+    let mut tampered_sf = sf;
+    tampered_sf[0] ^= 0xFF;
+    entries
+        .iter_mut()
+        .find(|(name, _)| name == "META-INF/OTHER.SF")
+        .unwrap()
+        .1 = tampered_sf;
+    let tampered = tmp.path().join("multi-tampered.zip");
+    std::fs::write(&tampered, zip_bytes(&entries)).unwrap();
+    assert!(ArtifactVerifier::verify(&tampered, &keys, &ui).is_err());
+}
+
+#[test]
+fn test_sign_rejects_lone_custom_key_without_cert() {
+    let tmp = TempDir::new().unwrap();
+    let input = create_test_zip(tmp.path(), "in.zip", &[("a.txt", b"hello")]);
+    let key = tmp.path().join("dummy.key");
+    std::fs::write(&key, b"not a key").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zipsignerust"))
+        .args([
+            "sign",
+            input.to_str().unwrap(),
+            tmp.path().join("out.zip").to_str().unwrap(),
+            "-k",
+            key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("both --private-key and --public-key"),
+        "got: {text}"
+    );
 }

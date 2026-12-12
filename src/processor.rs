@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::{tempdir, NamedTempFile};
 use zip::{
@@ -31,10 +31,18 @@ use zip::{
     CompressionMethod, DateTime, ZipArchive,
 };
 
+/// Cap on recursive nested-ZIP signing, bounding recursion depth against
+/// crafted deeply nested archives. Signed nested copies live in temp files
+/// (see `NestedDigests`), so memory stays bounded regardless of nest size.
+const MAX_NESTED_ZIP_DEPTH: usize = 10;
+
 #[derive(Debug)]
 pub struct NestedDigests {
     pub digests: BTreeMap<String, String>,
-    pub nested_files: BTreeMap<String, Vec<u8>>,
+    /// Signed nested archives on disk, keyed by entry name. The files live
+    /// in `_temp_dir`; keep this struct alive until they are embedded.
+    pub nested_files: BTreeMap<String, PathBuf>,
+    _temp_dir: tempfile::TempDir,
 }
 
 pub struct ArtifactProcessor;
@@ -98,7 +106,22 @@ impl ArtifactProcessor {
         keys: &KeyChain,
         ui: &Ui,
     ) -> Result<NestedDigests, SignerError> {
+        Self::compute_digests_prepare_nested_depth(path, keys, ui, 0)
+    }
+
+    fn compute_digests_prepare_nested_depth(
+        path: &Path,
+        keys: &KeyChain,
+        ui: &Ui,
+        depth: usize,
+    ) -> Result<NestedDigests, SignerError> {
+        if depth > MAX_NESTED_ZIP_DEPTH {
+            return Err(SignerError::Validation(format!(
+                "Nested ZIP depth exceeds limit of {MAX_NESTED_ZIP_DEPTH}"
+            )));
+        }
         let mut archive = Self::open_zip(path)?;
+        let work = tempdir()?;
         let (mut digests, mut nested_files) = (BTreeMap::new(), BTreeMap::new());
 
         for i in 0..archive.len() {
@@ -109,17 +132,12 @@ impl ArtifactProcessor {
                 continue;
             }
 
-            if name.ends_with(".zip") {
+            if name.to_ascii_lowercase().ends_with(".zip") {
                 ui.debug(&format!("Nested: {}", name));
-                let tmpdir = tempdir()?;
-                let (src, signed) = (
-                    tmpdir.path().join("nested-src.zip"),
-                    tmpdir.path().join("nested-signed.zip"),
-                );
-
-                ui.debug(&format!("Tmp: {:?}", tmpdir.path()));
-                ui.info(&format!("Dir: {:?}", tmpdir.path()));
-                ui.debug(&format!("Extr: {:?}", src));
+                // Scratch extraction path reused per entry; each signed copy
+                // gets its own file (by entry index) inside `work`.
+                let src = work.path().join("nested-src.zip");
+                let signed = work.path().join(format!("{i}.signed.zip"));
 
                 {
                     let mut out = OpenOptions::new()
@@ -131,14 +149,12 @@ impl ArtifactProcessor {
                     ui.debug(&format!("Extr: {} -> {}", name, src.display()));
                 }
 
-                Self::sign_nested_src(&src, &signed, keys, ui)?;
+                Self::sign_nested_src(&src, &signed, keys, ui, depth + 1)?;
 
-                let nested_bytes = fs::read(&signed)?;
-                let digest = CryptoEngine::compute_sha256(&nested_bytes);
+                let digest = CryptoEngine::compute_stream_sha256(&mut File::open(&signed)?)?;
                 digests.insert(name.clone(), digest.clone());
-                nested_files.insert(name.clone(), nested_bytes);
+                nested_files.insert(name.clone(), signed);
                 ui.debug(&format!("Proc: {} -> SHA-256: {}", name, &digest[..8]));
-                ui.debug(&format!("Cleanup: {:?}", tmpdir.path()));
             } else {
                 let digest =
                     CryptoEngine::compute_stream_sha256_with_ui(&mut f, Some(ui), Some(&name))?;
@@ -149,6 +165,7 @@ impl ArtifactProcessor {
         Ok(NestedDigests {
             digests,
             nested_files,
+            _temp_dir: work,
         })
     }
 
@@ -159,8 +176,9 @@ impl ArtifactProcessor {
         signed: &Path,
         keys: &KeyChain,
         ui: &Ui,
+        depth: usize,
     ) -> Result<(), SignerError> {
-        let nested = Self::compute_digests_prepare_nested(src, keys, ui)?;
+        let nested = Self::compute_digests_prepare_nested_depth(src, keys, ui, depth)?;
         ui.debug(&format!("Nested: {} entries", nested.digests.len()));
         Self::write_signed_zip_with_sources(
             src,
@@ -174,19 +192,19 @@ impl ArtifactProcessor {
         Ok(())
     }
 
-    /// Sum of entry sizes, using pre-signed bytes where available.
+    /// Sum of entry sizes, using pre-signed nested files where available.
     fn total_entry_size(
         archive: &mut ZipArchive<BufReader<File>>,
-        nested_files: Option<&BTreeMap<String, Vec<u8>>>,
+        nested_files: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<u64, SignerError> {
         let mut total = 0u64;
         for i in 0..archive.len() {
             let f = archive.by_index(i)?;
             if !f.name().ends_with('/') && !Self::is_sig_file(f.name()) {
-                total += nested_files
-                    .and_then(|m| m.get(f.name()))
-                    .map(|b| b.len() as u64)
-                    .unwrap_or_else(|| f.size());
+                total += match nested_files.and_then(|m| m.get(f.name())) {
+                    Some(p) => fs::metadata(p)?.len(),
+                    None => f.size(),
+                };
             }
         }
         Ok(total)
@@ -248,7 +266,7 @@ impl ArtifactProcessor {
         output: &Path,
         keys: &KeyChain,
         digests: &BTreeMap<String, String>,
-        nested_files: &BTreeMap<String, Vec<u8>>,
+        nested_files: &BTreeMap<String, PathBuf>,
         ui: &Ui,
     ) -> Result<(), SignerError> {
         Self::check_distinct_paths(input, output)?;
@@ -301,7 +319,7 @@ impl ArtifactProcessor {
         directory: &Path,
         keys: &KeyChain,
         digests: &BTreeMap<String, String>,
-        nested_files: &BTreeMap<String, Vec<u8>>,
+        nested_files: &BTreeMap<String, PathBuf>,
         ui: &Ui,
     ) -> Result<NamedTempFile, SignerError> {
         let mut archive = Self::open_zip(input)?;
@@ -326,13 +344,10 @@ impl ArtifactProcessor {
                 let (compression, mode) = (f.compression(), f.unix_mode().unwrap_or(0o644));
                 Self::start_copied_entry(&mut writer, &name, compression, mode, timestamp)?;
 
-                if let Some(nested_bytes) = nested_files.get(&name) {
+                if let Some(nested_path) = nested_files.get(&name) {
                     ui.info(&format!("Embed: {}", name));
-                    writer.write_all(nested_bytes)?;
-                    if ui.has_progress_bar() {
-                        ui.update_progress(pos + nested_bytes.len() as u64);
-                    }
-                    pos += nested_bytes.len() as u64;
+                    let mut nested_file = File::open(nested_path)?;
+                    pos += Self::copy_tracked(&mut nested_file, &mut writer, &mut buf, ui, pos)?;
                 } else {
                     pos += Self::copy_tracked(&mut f, &mut writer, &mut buf, ui, pos)?;
                 }
@@ -345,6 +360,10 @@ impl ArtifactProcessor {
         }?;
 
         Self::finalize_zip_writer(writer, staged.path(), ui, "Sources")?;
+        // NamedTempFile is 0600; published output should match the input's mode.
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(input)?.permissions())?;
         Ok(staged)
     }
 

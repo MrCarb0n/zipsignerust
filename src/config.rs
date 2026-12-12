@@ -265,6 +265,15 @@ impl Config {
 
         let cert_path = Self::load_cert_opt(matches, "", ui, verbose)?;
 
+        // Signing needs a matching pair; a lone custom half would silently
+        // pair with the embedded dev key/cert and only fail later.
+        if key_path.is_some() != cert_path.is_some() {
+            return Err(SignerError::Config(
+                "Pass both --private-key and --public-key, or neither to use the embedded dev key."
+                    .into(),
+            ));
+        }
+
         let overwrite = matches.get_flag("overwrite");
 
         Ok(Self {

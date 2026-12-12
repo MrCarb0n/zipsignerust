@@ -130,6 +130,35 @@ fn attr_digest(attr: &ASN1Block, md_oid: &OID) -> Option<Vec<u8>> {
     }
 }
 
+/// signingTime (OID 1.2.840.113549.1.9.5) Unix timestamp from one Attribute.
+fn attr_time(attr: &ASN1Block, st_oid: &OID) -> Option<i64> {
+    match attr {
+        ASN1Block::Sequence(_, items) => match items.as_slice() {
+            [ASN1Block::ObjectIdentifier(_, o), ASN1Block::Set(_, vals)] if o == st_oid => {
+                match vals.as_slice() {
+                    [ASN1Block::UTCTime(_, t)] | [ASN1Block::GeneralizedTime(_, t)] => {
+                        Some(t.assume_utc().unix_timestamp())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The single signingTime in signed attributes, if exactly one is present.
+fn signed_attrs_signing_time(bytes: &[u8]) -> Option<i64> {
+    let attrs = from_der(bytes).ok()?;
+    let st_oid = simple_asn1::oid!(1, 2, 840, 113549, 1, 9, 5);
+    let mut times = attrs.iter().filter_map(|attr| attr_time(attr, &st_oid));
+    match (times.next(), times.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
 fn signed_attrs_digest(bytes: &[u8]) -> Result<Vec<u8>, SignerError> {
     let attrs = from_der(bytes)
         .map_err(|e| SignerError::Validation(format!("Invalid signed attributes: {e}")))?;
@@ -201,6 +230,7 @@ pub struct SignerInfo {
     pub signature: Vec<u8>,
     pub signed_data: Vec<u8>,
     pub message_digest: Option<Vec<u8>>,
+    pub signing_time_unix: Option<i64>,
     pub digest_algorithm: DigestAlgorithm,
     pub signer_cert_der: Vec<u8>,
 }
@@ -274,13 +304,17 @@ pub fn extract_signer_info(pkcs7_der: &[u8]) -> Result<SignerInfo, SignerError> 
             SignerError::Validation("Unsupported or missing PKCS7 digest algorithm".into())
         })?;
     // Authenticated attributes are optional for interop; if present verify over them.
-    let (signed_data, message_digest) = if let Some(bytes) = si
+    let (signed_data, message_digest, signing_time_unix) = if let Some(bytes) = si
         .get(3)
         .and_then(|slot| der_content(pkcs7_der, slot.offset(), 0xa0))
     {
-        (wrap_tag(0x31, bytes), Some(signed_attrs_digest(bytes)?))
+        (
+            wrap_tag(0x31, bytes),
+            Some(signed_attrs_digest(bytes)?),
+            signed_attrs_signing_time(bytes),
+        )
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, None)
     };
     let signature_index = if message_digest.is_some() { 5 } else { 4 };
     let (Some(ASN1Block::Sequence(..)), Some(ASN1Block::OctetString(_, signature))) =
@@ -292,6 +326,7 @@ pub fn extract_signer_info(pkcs7_der: &[u8]) -> Result<SignerInfo, SignerError> 
         signature: signature.clone(),
         signed_data,
         message_digest,
+        signing_time_unix,
         digest_algorithm,
         signer_cert_der,
     })
@@ -372,9 +407,43 @@ pub fn gen_rsa(keys: &KeyChain, sf: &[u8]) -> Result<Vec<u8>, SignerError> {
         ],
     );
 
-    let auth_attrs_set = ASN1Block::Set(0, vec![attr_ct, attr_md]);
-    let auth_attrs_der = simple_asn1::to_der(&auth_attrs_set)
-        .map_err(|e| SignerError::Config(format!("ASN1 encode error: {}", e)))?;
+    // signingTime=now so verifiers can evaluate cert validity at signing
+    // time. This makes signatures differ between runs (entry timestamps
+    // stay reproducible). Built via parsed DER since simple_asn1's time
+    // types are not re-exported.
+    let oid_signing_time = simple_asn1::oid!(1, 2, 840, 113549, 1, 9, 5);
+    let now = ASN1Time::now().to_datetime();
+    let utc_text = format!(
+        "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+        now.year().rem_euclid(100),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let mut utc_der = vec![0x17, utc_text.len() as u8];
+    utc_der.extend_from_slice(utc_text.as_bytes());
+    let utc_block = from_der(&utc_der)
+        .ok()
+        .and_then(|mut blocks| blocks.pop())
+        .ok_or_else(|| SignerError::Config("Failed to build signingTime".into()))?;
+    let attr_st = ASN1Block::Sequence(
+        0,
+        vec![
+            ASN1Block::ObjectIdentifier(0, oid_signing_time),
+            ASN1Block::Set(0, vec![utc_block]),
+        ],
+    );
+
+    // DER SET OF must be sorted by encoding; simple_asn1 does not sort.
+    let mut attr_ders = [attr_ct, attr_md, attr_st]
+        .iter()
+        .map(simple_asn1::to_der)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| SignerError::Config(format!("ASN1 encode error: {e}")))?;
+    attr_ders.sort();
+    let auth_attrs_der = wrap_tag(0x31, &attr_ders.concat());
 
     let mut auth_attrs_implicit = auth_attrs_der.clone();
     if auth_attrs_implicit.is_empty() || auth_attrs_implicit[0] != 0x31 {
@@ -617,5 +686,32 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn signing_time_parses_single_utc_time() {
+        // Our own signatures carry signingTime=now.
+        let keys = KeyChain::new(None, None, &crate::ui::Ui::silent()).unwrap();
+        let der = gen_rsa(&keys, b"signature-file-bytes").unwrap();
+        let t = extract_signer_info(&der)
+            .unwrap()
+            .signing_time_unix
+            .expect("signingTime present");
+        assert!((ASN1Time::now().timestamp() - t).abs() < 5);
+
+        let utc = from_der(b"\x17\x0d260101000000Z")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let attr = ASN1Block::Sequence(
+            0,
+            vec![
+                ASN1Block::ObjectIdentifier(0, simple_asn1::oid!(1, 2, 840, 113549, 1, 9, 5)),
+                ASN1Block::Set(0, vec![utc]),
+            ],
+        );
+        let encoded = simple_asn1::to_der(&attr).unwrap();
+        assert_eq!(signed_attrs_signing_time(&encoded), Some(1_767_225_600));
     }
 }

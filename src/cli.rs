@@ -278,6 +278,14 @@ fn run_sign(config: &Config, inplace: bool, ui: &Ui) -> Result<(), SignerError> 
         io::copy(staged.as_file_mut(), &mut io::stdout())?;
         return Ok(());
     }
+    // Stdin input is a 0600 temp file; don't propagate that to a named output.
+    #[cfg(unix)]
+    if config.input_temp_file.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
     let backup = if inplace {
         let backup = create_backup(&output)?;
         ui.warn(&format!("Backup created: {}", backup.display()));
