@@ -653,6 +653,13 @@ fn openssl_signed_zip(
 
 #[test]
 fn test_verify_rejects_duplicate_entries() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return; // Duplicate-entry rewrite helper needs python3.
+    }
     let tmp = TempDir::new().unwrap();
     let ui = silent_ui();
     let keys = KeyChain::new(None, None, &ui).unwrap();

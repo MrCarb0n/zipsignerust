@@ -1,0 +1,37 @@
+name: CI
+on:
+    push:
+        branches: ["master"]
+    pull_request:
+permissions:
+    contents: read
+jobs:
+    test:
+        name: ${{ matrix.os }}
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest, macos-latest]
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt, clippy
+            - name: Format
+              if: matrix.os == 'ubuntu-latest'
+              run: cargo fmt --check
+            - name: Clippy
+              if: matrix.os == 'ubuntu-latest'
+              run: cargo clippy --locked --all-targets -- -D warnings
+            - name: Build (release, locked)
+              run: cargo build --locked --release
+            - name: Test (debug)
+              run: cargo test --locked --all-targets -- --test-threads=1
+            - name: Test (release)
+              run: cargo test --locked --release --all-targets -- --test-threads=1
+            - name: macOS x86_64 target check
+              if: matrix.os == 'macos-latest'
+              run: |
+                  rustup target add x86_64-apple-darwin
+                  cargo build --locked --release --target x86_64-apple-darwin
